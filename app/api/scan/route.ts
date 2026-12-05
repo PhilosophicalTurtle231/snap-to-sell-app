@@ -18,7 +18,10 @@ export async function POST(req: Request) {
 
   // One credit per scan, taken before any paid call
   const { data: left, error } = await admin().rpc("consume_credit", { uid: user.id });
-  if (error) return NextResponse.json({ error: "Could not check credits" }, { status: 500 });
+  if (error) {
+    console.error("consume_credit failed:", error);
+    return NextResponse.json({ error: "Could not check credits" }, { status: 500 });
+  }
   if (left === null) return NextResponse.json({ error: "No credits left" }, { status: 402 });
 
   try {

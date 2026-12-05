@@ -25,3 +25,8 @@ language sql security definer set search_path = public as $$
 $$;
 revoke execute on function public.consume_credit(uuid) from public, anon, authenticated;
 revoke execute on function public.refund_credit(uuid) from public, anon, authenticated;
+-- The server (secret key = service_role) must be allowed to use them.
+grant select, insert, update on public.profiles to service_role;
+grant select on public.profiles to authenticated;
+grant execute on function public.consume_credit(uuid) to service_role;
+grant execute on function public.refund_credit(uuid) to service_role;

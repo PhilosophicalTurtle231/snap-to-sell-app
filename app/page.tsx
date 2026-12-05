@@ -2,6 +2,9 @@
 import { useEffect, useState } from "react";
 import type { Session } from "@supabase/supabase-js";
 import { supabase } from "@/lib/supabaseBrowser";
+import { FREE_CREDITS, PLANS, money, type PlanKey } from "@/lib/plans";
+
+type Profile = { credits: number; plan: string; plan_status: string | null; plan_renews_at: string | null; stripe_customer_id: string | null };
 
 type Listing = {
   title: string; description: string; category: string; confidence: string; notes: string;
@@ -56,6 +59,9 @@ async function composite(cut: Blob): Promise<Blob | null> {
 export default function Home() {
   const [session, setSession] = useState<Session | null>(null);
   const [credits, setCredits] = useState<number | null>(null);
+  const [profile, setProfile] = useState<Profile | null>(null);
+  const [paying, setPaying] = useState<string>("");
+  const [banner, setBanner] = useState("");
   const [email, setEmail] = useState("");
   const [sent, setSent] = useState(false);
   const [blob, setBlob] = useState<Blob | null>(null);
@@ -74,10 +80,53 @@ export default function Home() {
     return () => data.subscription.unsubscribe();
   }, []);
 
+  async function loadProfile() {
+    const { data } = await supabase.from("profiles").select("credits, plan, plan_status, plan_renews_at, stripe_customer_id").single();
+    setProfile(data); setCredits(data?.credits ?? null);
+    return data as Profile | null;
+  }
+
   useEffect(() => {
-    if (!session) { setCredits(null); return; }
-    supabase.from("profiles").select("credits").single().then(({ data }) => setCredits(data?.credits ?? null));
+    if (!session) { setCredits(null); setProfile(null); return; }
+    loadProfile();
   }, [session]);
+
+  // Back from Stripe Checkout: the webhook adds credits a moment later, so poll briefly.
+  useEffect(() => {
+    if (!session) return;
+    const q = new URLSearchParams(window.location.search).get("checkout");
+    if (!q) return;
+    window.history.replaceState(null, "", window.location.pathname);
+    if (q === "cancel") { setBanner("Checkout cancelled. You have not been charged."); return; }
+    setBanner("Payment complete. Adding your scans…");
+    let tries = 0, start: number | null = null;
+    const t = setInterval(async () => {
+      const p = await loadProfile();
+      if (start === null) start = p?.credits ?? 0;
+      if (++tries > 15 || (p && (p.credits > start || p.plan !== "free"))) {
+        clearInterval(t);
+        setBanner(tries > 15 ? "⚠ Payment done, but we haven't received Stripe's confirmation yet. Your scans will appear automatically once it arrives. If they don't within a few minutes, please contact support." : "Thank you! Your credits are ready.");
+      }
+    }, 2000);
+    return () => clearInterval(t);
+  }, [session]);
+
+  async function billing(path: "checkout" | "portal", plan?: PlanKey) {
+    if (!session) { document.querySelector<HTMLInputElement>("input[type=email]")?.focus(); window.scrollTo({ top: 0, behavior: "smooth" }); return; }
+    setPaying(plan || path); setBanner("");
+    try {
+      const r = await fetch("/api/" + path, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer " + session.access_token },
+        body: JSON.stringify({ plan }),
+      });
+      const j = await r.json();
+      if (!r.ok || !j.url) throw new Error(j.error || "Could not open payment page");
+      window.location.href = j.url;
+    } catch (e) {
+      setBanner("⚠ " + (e instanceof Error ? e.message : "Payment error")); setPaying("");
+    }
+  }
 
   async function login() {
     setErr("");
@@ -119,61 +168,157 @@ export default function Home() {
   const copy = (t: string) => navigator.clipboard.writeText(t);
 
   return (
-    <main>
-      <h1>📸 Snap to Sell</h1>
-      <p className="sub">One photo in. Title, description and a price out.</p>
-
-      {!session ? (
-        <div className="card">
-          <span className="label" style={{ marginTop: 0 }}>Sign in with email</span>
-          <input type="email" placeholder="you@example.com" value={email} onChange={(e) => setEmail(e.target.value)} />
-          <div className="row"><button className="btn" disabled={!email || sent} onClick={login}>{sent ? "Check your email for the link" : "Send me a login link"}</button></div>
-          {err && <p className="err">{err}</p>}
+    <>
+      <header className="top">
+        <div className="top-in">
+          <div className="logo">
+            <span className="mark"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><path d="M20.6 13.4 13.4 20.6a2 2 0 0 1-2.8 0L3 13V3h10l7.6 7.6a2 2 0 0 1 0 2.8Z"/><circle cx="7.5" cy="7.5" r="1.5" fill="#fff"/></svg></span>
+            Snap to Sell
+          </div>
+          <div className="spacer" />
+          {session && (
+            <>
+              {profile && profile.plan !== "free" && <span className="pill plan">{PLANS[profile.plan as PlanKey]?.name ?? profile.plan}</span>}
+              <a className="pill" href="#pricing"><b>{credits ?? "…"}</b> scans left</a>
+              <button className="link" onClick={() => supabase.auth.signOut()}>Sign out</button>
+            </>
+          )}
         </div>
-      ) : (
-        <>
-          <p className="note">{session.user.email} · {credits ?? "…"} scans left · <a href="#" onClick={(e) => { e.preventDefault(); supabase.auth.signOut(); }}>sign out</a></p>
-          <label className="drop">
-            {preview ? <img src={preview} alt="Your product" /> : <><span style={{ fontSize: 44 }}>📷</span><strong>Take or choose a photo</strong></>}
-            <input type="file" accept="image/*" capture="environment" hidden onChange={(e) => pick(e.target.files?.[0])} />
-          </label>
-          <div className="row">
-            <span>Currency</span>
-            <select value={cur} onChange={(e) => setCur(e.target.value)}><option>RON</option><option>EUR</option><option>USD</option><option>GBP</option></select>
-            <label className="note"><input type="checkbox" checked={pro} onChange={(e) => setPro(e.target.checked)} /> Remove background (pro)</label>
-          </div>
-          <div className="row"><button className="btn" disabled={!blob || busy} onClick={scan}>{busy ? "Working…" : "Create my listing"}</button></div>
-          {err && <p className="err">{err}</p>}
-        </>
-      )}
+      </header>
 
-      {listing && (
-        <>
-          <div className="card">
-            <span className="label" style={{ marginTop: 0 }}>Product photo</span>
-            <img className="result" src={photo || preview} alt="Product" />
-            {photoNote && <p className="note">{photoNote}</p>}
-            <div className="row"><a className="btn ghost" style={{ textAlign: "center", textDecoration: "none" }} href={photo || preview} download="product.jpg">Download photo</a></div>
-          </div>
-          <div className="card">
-            <span className="label" style={{ marginTop: 0 }}>Title</span>
-            <input type="text" defaultValue={listing.title} key={listing.title} />
-            <span className="label">Description</span>
-            <textarea defaultValue={listing.description} key={listing.description} />
-            <div className="row">
-              <button className="btn ghost" onClick={() => copy(listing.title)}>Copy title</button>
-              <button className="btn ghost" onClick={() => copy(listing.description)}>Copy description</button>
+      <section className="hero">
+        <div className="hero-in">
+          <span className="eyebrow">AI listing assistant</span>
+          <h1>One photo. <span>A ready-to-post listing.</span></h1>
+          <p className="sub">Get a title, a description and a market-based price in seconds, plus a clean studio-style product photo.</p>
+        </div>
+      </section>
+
+      <main>
+        {banner && <div className={banner.startsWith("⚠") ? "banner bad" : "banner"}><span>{banner}</span><button className="x" aria-label="Close" onClick={() => setBanner("")}>×</button></div>}
+        {!session ? (
+          <>
+            <div className="card">
+              <h2>Sign in to get started</h2>
+              <p className="hint">We'll email you a secure login link. No password needed. New accounts get 3 free scans.</p>
+              <input type="email" placeholder="you@company.com" value={email} onChange={(e) => setEmail(e.target.value)} />
+              <div className="row"><button className="btn" disabled={!email || sent} onClick={login}>{sent ? "Check your inbox for the link" : "Send me a login link"}</button></div>
+              {sent && <p className="ok">Link sent to {email}. Open it on this device.</p>}
+              {err && <p className="err">{err}</p>}
             </div>
-          </div>
+            <div className="steps">
+              <div className="step"><div className="n">1</div><strong>Snap</strong><span>Take one photo of your item.</span></div>
+              <div className="step"><div className="n">2</div><strong>Analyse</strong><span>AI identifies it and checks market prices.</span></div>
+              <div className="step"><div className="n">3</div><strong>Sell</strong><span>Copy the listing and post it anywhere.</span></div>
+            </div>
+          </>
+        ) : (
           <div className="card">
-            <span className="label" style={{ marginTop: 0 }}>Suggested price ({listing.confidence} confidence)</span>
-            <div className="price">{Math.round(listing.price)} {cur}</div>
-            <p className="note">range {Math.round(listing.price_low)}–{Math.round(listing.price_high)} {cur}</p>
-            <ul className="comps">{listing.comps?.map((c, i) => <li key={i}><span>{c.platform}</span><span className="note">{c.range} {cur}</span></li>)}</ul>
-            <p className="note">{listing.notes} Prices come from web research and can be off. Check a sold listing or two before posting.</p>
+            <h2>New listing</h2>
+            <p className="hint">Use good light and keep the whole item in frame.</p>
+            <label className="drop">
+              {preview ? <img src={preview} alt="Your product" /> : (
+                <>
+                  <span className="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3Z"/><circle cx="12" cy="13" r="3.5"/></svg></span>
+                  <strong>Take or upload a photo</strong>
+                  <small>JPG, PNG or HEIC</small>
+                </>
+              )}
+              <input type="file" accept="image/*" capture="environment" hidden onChange={(e) => pick(e.target.files?.[0])} />
+            </label>
+            <div className="opts">
+              <label className="opt">
+                <span>Currency<small>Price shown in</small></span>
+                <select value={cur} onChange={(e) => setCur(e.target.value)}><option>RON</option><option>EUR</option><option>USD</option><option>GBP</option></select>
+              </label>
+              <label className="opt">
+                <span>Studio background<small>Remove background (pro)</small></span>
+                <input className="switch" type="checkbox" checked={pro} onChange={(e) => setPro(e.target.checked)} />
+              </label>
+            </div>
+            <div className="row">
+              <button className="btn" disabled={!blob || busy} onClick={scan}>
+                {busy ? <><span className="spin" /> Analysing your item…</> : "Create my listing"}
+              </button>
+            </div>
+            {err && <p className="err">{err}{credits === 0 && <> · <a href="#pricing">Get more scans</a></>}</p>}
           </div>
-        </>
-      )}
-    </main>
+        )}
+
+        {listing && (
+          <>
+            <div className="grid">
+              <div className="card">
+                <span className="label">Product photo</span>
+                <img className="result" src={photo || preview} alt="Product" />
+                {photoNote && <p className="note">{photoNote}</p>}
+                <div className="row"><a className="btn ghost" href={photo || preview} download="product.jpg">Download photo</a></div>
+              </div>
+              <div className="card pricebox">
+                <span className="label">Suggested price<span className="badge">{listing.confidence} confidence</span></span>
+                <div className="price">{Math.round(listing.price)}<small>{cur}</small></div>
+                <p className="range">Range {Math.round(listing.price_low)}–{Math.round(listing.price_high)} {cur}</p>
+                <ul className="comps">{listing.comps?.map((c, i) => <li key={i}><span>{c.platform}</span><span>{c.range} {cur}</span></li>)}</ul>
+                <p className="note">{listing.notes} Prices come from web research and can be off. Check a sold listing or two before posting.</p>
+              </div>
+            </div>
+            <div className="card">
+              <span className="label">Title</span>
+              <input type="text" defaultValue={listing.title} key={listing.title} />
+              <span className="label">Description</span>
+              <textarea defaultValue={listing.description} key={listing.description} />
+              <div className="row">
+                <button className="btn ghost" onClick={() => copy(listing.title)}>Copy title</button>
+                <button className="btn ghost" onClick={() => copy(listing.description)}>Copy description</button>
+              </div>
+            </div>
+          </>
+        )}
+
+        <section id="pricing" className="pricing">
+          <div className="pricing-head">
+            <h2>Simple, transparent pricing</h2>
+            <p>Start with {FREE_CREDITS} free scans. One scan = one complete listing. Failed scans are always free.</p>
+          </div>
+          {profile && profile.plan !== "free" && (
+            <div className="current">
+              <div>
+                <strong>You're on {PLANS[profile.plan as PlanKey]?.name ?? profile.plan}</strong>
+                <span>
+                  {profile.plan_status === "past_due" ? "Payment failed. Please update your card." :
+                    profile.plan_renews_at ? `Renews ${new Date(profile.plan_renews_at).toLocaleDateString()}` : ""}
+                </span>
+              </div>
+              <button className="btn ghost" disabled={!!paying} onClick={() => billing("portal")}>{paying === "portal" ? "Opening…" : "Manage billing"}</button>
+            </div>
+          )}
+          <div className="plans">
+            {(Object.keys(PLANS) as PlanKey[]).map((k) => {
+              const p = PLANS[k];
+              const mine = profile?.plan === k;
+              const subLocked = p.mode === "subscription" && !!profile && profile.plan !== "free";
+              return (
+                <div key={k} className={"plan" + (k === "pro" ? " featured" : "")}>
+                  {k === "pro" && <span className="tag">Most popular</span>}
+                  <h3>{p.name}</h3>
+                  <p className="blurb">{p.blurb}</p>
+                  <div className="amount">{money(p.amount)}<span>{p.mode === "subscription" ? "/month" : " one-time"}</span></div>
+                  <p className="per">{money(Math.round(p.amount / p.credits))} per scan</p>
+                  <ul>{p.features.map((f) => <li key={f}>{f}</li>)}</ul>
+                  <button
+                    className={"btn" + (k === "pro" ? "" : " ghost")}
+                    disabled={!!paying || mine || (subLocked && !mine)}
+                    onClick={() => billing("checkout", k)}
+                  >
+                    {paying === k ? "Opening checkout…" : mine ? "Current plan" : subLocked ? "Switch in Manage billing" : !session ? "Sign in to start" : p.mode === "subscription" ? `Choose ${p.name}` : "Buy credits"}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+          <p className="fine">Secure payments by Stripe. Cancel anytime and keep your unused scans.</p>
+        </section>
+      </main>
+    </>
   );
 }
